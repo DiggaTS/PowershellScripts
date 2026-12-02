@@ -11,7 +11,7 @@ param()
 
 $DefaultDomain = "zockn.com"
 $DefaultMetadataUrl = "https://login.sghrz-int.com/realms/m365-zockn-com/protocol/saml/descriptor"
-$BackupDirectory = ".\\Backups"
+$BackupDirectory = ".\Backups"
 $Domain = ""
 $MetadataUrl = ""
 
