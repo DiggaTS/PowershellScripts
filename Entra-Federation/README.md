@@ -25,23 +25,18 @@ PowerShell-Werkzeug zum Prüfen, kontrollierten Aktualisieren und optionalen Neu
 
 ## Ausführen
 
-Dry-Run (Standard):
+Das Skript wird ohne Parameter gestartet:
 
     .\Entra-FederationHealthCheck.ps1
 
-Änderungen anwenden:
+Beim Start werden die Entra-Domäne und die Keycloak-Metadaten-URL abgefragt. Für beide Eingaben wird ein Beispiel angezeigt. Mit Enter kann jeweils der angezeigte Standardwert übernommen werden.
 
-    .\Entra-FederationHealthCheck.ps1 -Apply
+- Bei einer bereits föderierten Domain wird die vorhandene Federation geprüft und ein Update vorbereitet.
+- Bei einer Managed-Domain fragt das Skript, ob eine neue Federation erstellt werden soll.
+- Nach Anzeige aller geplanten Änderungen fragt das Skript, ob diese tatsächlich ausgeführt werden sollen. Nur die exakte Eingabe JA startet die Schreiboperation.
+- Bei jeder anderen Eingabe wird ohne Änderungen abgebrochen.
 
-Neue Federation für eine verifizierte Managed-Domain anlegen:
-
-    .\Entra-FederationHealthCheck.ps1 -Apply -CreateFederation
-
-Anderen Domainnamen und Metadaten-Endpunkt verwenden:
-
-    .\Entra-FederationHealthCheck.ps1 -Domain example.com -MetadataUrl https://login.example.com/realms/example/protocol/saml/descriptor
-
-Bei einer Managed-Domain fragt das Skript interaktiv, ob eine neue Federation erstellt werden soll. Bei Neuanlage wird ein explizites JA verlangt. Erst danach wird der Ausgangszustand erneut geprüft, ein Backup erstellt und die Federation angelegt. Bei einer bestehenden Federation wird wie bisher ein Update ausgeführt.
+Es gibt keine Schalter wie -Apply oder -CreateFederation mehr.
 
 ## Verwaltete Eigenschaften
 
