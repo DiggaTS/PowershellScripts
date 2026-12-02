@@ -4,17 +4,16 @@
 .SYNOPSIS
   Entra Federation Health Check, Update and optional Creation for a Keycloak SAML federation.
 .DESCRIPTION
-  Default is read-only DRY-RUN. Use -Apply to enable changes. A verified Managed domain can be federated after an explicit prompt.
+  All settings and the decision to apply changes are collected interactively.
 #>
 [CmdletBinding()]
-param(
-    [string]$Domain = "zockn.com",
-    [string]$MetadataUrl = "https://login.sghrz-int.com/realms/m365-zockn-com/protocol/saml/descriptor",
-    [string]$BackupDirectory = ".\Backups",
-    [switch]$Apply,
-    [switch]$SkipTranscript,
-    [switch]$CreateFederation
-)
+param()
+
+$DefaultDomain = "zockn.com"
+$DefaultMetadataUrl = "https://login.sghrz-int.com/realms/m365-zockn-com/protocol/saml/descriptor"
+$BackupDirectory = ".\\Backups"
+$Domain = ""
+$MetadataUrl = ""
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -98,15 +97,28 @@ function Compare-Setting([string]$Name,[object]$Current,[object]$Target,[string]
 }
 
 try {
-    if (-not $SkipTranscript) {
-        $logDir = Join-Path (Get-Location) "Logs"
-        if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
-        $logFile = Join-Path $logDir ("EntraFederation_{0}_{1}.log" -f ($Domain -replace '[^a-zA-Z0-9.-]','_'),(Get-Date -Format "yyyyMMdd_HHmmss"))
-        Start-Transcript -Path $logFile -Append | Out-Null
-        $script:TranscriptStarted = $true
-    }
+    Section "1. Eingaben"
+    Write-Host "Bitte die Entra-Domäne eingeben."
+    Write-Host "Beispiel: $DefaultDomain"
+    $Domain = Read-Host "Domäne [$DefaultDomain]"
+    if ([string]::IsNullOrWhiteSpace($Domain)) { $Domain = $DefaultDomain }
+    $Domain = $Domain.Trim()
+    if ($Domain -notmatch '^(?=.{1,253}$)([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$') { throw "Ungültiger Domänenname: $Domain" }
+    Write-Host ""
+    Write-Host "Bitte die Keycloak-SAML-Metadaten-URL eingeben."
+    Write-Host "Beispiel: $DefaultMetadataUrl"
+    $MetadataUrl = Read-Host "Metadata URL [Standard verwenden mit Enter]"
+    if ([string]::IsNullOrWhiteSpace($MetadataUrl)) { $MetadataUrl = $DefaultMetadataUrl }
+    $metadataUri = $null
+    if (-not [uri]::TryCreate($MetadataUrl,[UriKind]::Absolute,[ref]$metadataUri) -or $metadataUri.Scheme -ne "https") { throw "Die Metadata URL muss eine gültige HTTPS-URL sein: $MetadataUrl" }
+    $MetadataUrl = $metadataUri.AbsoluteUri
+    $logDir = Join-Path (Get-Location) "Logs"
+    if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+    $logFile = Join-Path $logDir ("EntraFederation_{0}_{1}.log" -f ($Domain -replace '[^a-zA-Z0-9.-]','_'),(Get-Date -Format "yyyyMMdd_HHmmss"))
+    Start-Transcript -Path $logFile -Append | Out-Null
+    $script:TranscriptStarted = $true
 
-    Section "1. Microsoft Graph und Voraussetzungen"
+    Section "2. Microsoft Graph und Voraussetzungen"
     if (-not (Get-Module -ListAvailable -Name Microsoft.Graph.Identity.DirectoryManagement)) {
         throw "Microsoft.Graph.Identity.DirectoryManagement fehlt. Installation: Install-Module Microsoft.Graph -Scope CurrentUser"
     }
@@ -118,11 +130,11 @@ try {
     if ($null -eq $ctx) { throw "Microsoft Graph Anmeldung fehlgeschlagen." }
     Status OK "Graph angemeldet als $($ctx.Account)."
     if (@($ctx.Scopes) -notcontains "Domain.ReadWrite.All") {
-        $script:Warnings.Add("Domain.ReadWrite.All ist in der aktuellen Sitzung nicht erkennbar; Apply kann an fehlenden Rechten scheitern.")
+        $script:Warnings.Add("Domain.ReadWrite.All ist in der aktuellen Sitzung nicht erkennbar; die Schreiboperation kann an fehlenden Rechten scheitern.")
         Status WARN $script:Warnings[-1]
     }
 
-    Section "2. Domain und Federation auslesen"
+    Section "3. Domain und Federation auslesen"
     $domainObject = Get-MgDomain -DomainId $Domain -ErrorAction Stop
     Write-Host "Domain: $($domainObject.Id)"
     Write-Host "AuthenticationType: $($domainObject.AuthenticationType)"
@@ -137,19 +149,16 @@ try {
         if ($null -eq $current) { throw "Domain ist als Federated markiert, aber es wurde keine Federation-Konfiguration gefunden. Inkonsistenter Zustand; manuelle Prüfung erforderlich." }
         $federationId = [string]$current.Id
         Status OK "Domain ist verifiziert und föderiert. Federation-ID: $federationId"
-        if ($CreateFederation) { throw "-CreateFederation wurde angegeben, die Domain besitzt aber bereits eine Federation. Verwende den Update-Modus." }
     } else {
         if ($null -ne $current) { throw "Domain ist Managed, aber es existiert bereits eine Federation-Konfiguration. Inkonsistenter Zustand; manuelle Prüfung erforderlich." }
-        if (-not $CreateFederation) {
             $createAnswer = Read-Host "Die Domain ist Managed und hat keine Federation. Soll eine neue Keycloak-SAML-Federation erstellt werden? (JA/NEIN)"
             if ($createAnswer -cne "JA") { Status WARN "Neuanlage abgebrochen; es wurden keine Änderungen vorgenommen."; return }
-        }
         $isCreate = $true
         $federationId = $null
         Status WARN "Neue Federation wird vorbereitet. Die Domain wird bei Apply von Managed auf Federated umgestellt."
     }
 
-    Section "3. Keycloak-Metadaten prüfen"
+    Section "4. Keycloak-Metadaten prüfen"
     Write-Host "Metadata URL: $MetadataUrl"
     $response = Invoke-WebRequest -Uri $MetadataUrl -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
     if ([int]$response.StatusCode -ne 200) { throw "Metadata URL lieferte HTTP $($response.StatusCode)." }
@@ -206,7 +215,7 @@ try {
     Write-Host "Gültig bis: $($idpCert.NotAfter)"
     foreach ($w in $script:Warnings) { Status WARN $w }
 
-    Section "4. Soll-/Ist-Vergleich"
+    Section "5. Soll-/Ist-Vergleich"
     if ($isCreate) {
         $script:UpdateBody = @{
             DisplayName = $Domain
@@ -231,7 +240,7 @@ try {
         Compare-Setting "IsSignedAuthenticationRequestRequired" $current.IsSignedAuthenticationRequestRequired $signedRequests "IsSignedAuthenticationRequestRequired" -Managed
     }
 
-    Section "5. Weitere Eigenschaften (nur Anzeige)"
+    Section "6. Weitere Eigenschaften (nur Anzeige)"
     foreach ($name in @("ActiveSignInUri","MetadataExchangeUri","DisplayName","FederatedIdpMfaBehavior","PromptLoginBehavior","NextSigningCertificate","SigningCertificateUpdateStatus")) {
         $v = if ($null -ne $current) { Get-Property $current $name } else { $null }
         if ($name -match "Certificate" -and -not [string]::IsNullOrWhiteSpace([string]$v)) { $v = "vorhanden (Wert ausgelesen)" }
@@ -239,7 +248,7 @@ try {
         Status INFO "$name = $v"
     }
 
-    Section "6. Änderungsübersicht"
+    Section "7. Änderungsübersicht"
     Write-Host "Domain: $Domain"
     Write-Host "Modus: $(if ($isCreate) {'Neuanlage'} else {'Update'})"
     Write-Host "Federation ID: $(if ($federationId) {$federationId} else {'wird neu erzeugt'})"
@@ -251,16 +260,13 @@ try {
     }
     foreach ($c in $script:Changes) { Status CHANGE "$($c.Property) wird aktualisiert." }
 
-    if (-not $Apply) {
-        Status WARN "DRY-RUN: Es wurden keine Änderungen vorgenommen. Zum Anwenden mit -Apply erneut starten."
-        return
-    }
-
-    Section "7. Bestätigung"
-    $answer = Read-Host "Zum Anwenden exakt JA eingeben"
+    Section "8. Bestätigung"
+    Write-Host "ACHTUNG: Die folgenden Änderungen werden an Microsoft Entra ID übertragen."
+    if ($isCreate) { Write-Host "Bei der Neuanlage wird die Domain von Managed auf Federated umgestellt." }
+    $answer = Read-Host "Änderungen jetzt durchführen? Exakt JA eingeben"
     if ($answer -cne "JA") { Status WARN "Abgebrochen; keine Änderungen vorgenommen."; return }
 
-    Section "8. Erneut prüfen und Backup erstellen"
+    Section "9. Erneut prüfen und Backup erstellen"
     $domainAgain = Get-MgDomain -DomainId $Domain -ErrorAction Stop
     if ($domainAgain.IsVerified -ne $true) { throw "Domain ist nicht mehr verifiziert. Abbruch." }
     $currentAgain = Get-Federation $Domain
@@ -299,7 +305,7 @@ try {
     } | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $backupPath -Encoding UTF8
     Status OK "Backup erstellt: $backupPath"
 
-    Section "9. $(if ($isCreate) {'Federation anlegen'} else {'Federation aktualisieren'})"
+    Section "10. $(if ($isCreate) {'Federation anlegen'} else {'Federation aktualisieren'})"
     if ($isCreate) {
         $created = New-MgDomainFederationConfiguration -DomainId $Domain -BodyParameter $script:UpdateBody -ErrorAction Stop
         if ($null -eq $created -or [string]::IsNullOrWhiteSpace([string]$created.Id)) {
@@ -312,7 +318,7 @@ try {
         Status OK "Update wurde von Microsoft Graph angenommen."
     }
 
-    Section "10. Verifikation"
+    Section "11. Verifikation"
     $after = Get-Federation $Domain
     $failed = $false
     foreach ($property in $script:UpdateBody.Keys) {
