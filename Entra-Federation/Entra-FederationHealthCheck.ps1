@@ -2,9 +2,9 @@
 #requires -Modules Microsoft.Graph.Identity.DirectoryManagement
 <#
 .SYNOPSIS
-  Entra Federation Health Check & Update for an existing Keycloak SAML federation.
+  Entra Federation Health Check, Update and optional Creation for a Keycloak SAML federation.
 .DESCRIPTION
-  Default is read-only DRY-RUN. Use -Apply to enable changes.
+  Default is read-only DRY-RUN. Use -Apply to enable changes. A verified Managed domain can be federated after an explicit prompt.
 #>
 [CmdletBinding()]
 param(
@@ -12,7 +12,8 @@ param(
     [string]$MetadataUrl = "https://login.sghrz-int.com/realms/m365-zockn-com/protocol/saml/descriptor",
     [string]$BackupDirectory = ".\Backups",
     [switch]$Apply,
-    [switch]$SkipTranscript
+    [switch]$SkipTranscript,
+    [switch]$CreateFederation
 )
 
 Set-StrictMode -Version Latest
@@ -64,7 +65,8 @@ function Get-Endpoint([xml]$Xml,[string]$ServiceName) {
 }
 function Get-Federation([string]$DomainName) {
     $items = @(Get-MgDomainFederationConfiguration -DomainId $DomainName -ErrorAction Stop)
-    if ($items.Count -ne 1) { throw "Für $DomainName wurden $($items.Count) Federation-Konfigurationen gefunden; erwartet wird genau eine." }
+    if ($items.Count -gt 1) { throw "Für $DomainName wurden $($items.Count) Federation-Konfigurationen gefunden; erwartet wird maximal eine." }
+    if ($items.Count -eq 0) { return $null }
     return $items[0]
 }
 function Compare-Setting([string]$Name,[object]$Current,[object]$Target,[string]$Property,[switch]$Managed) {
@@ -125,12 +127,27 @@ try {
     Write-Host "Domain: $($domainObject.Id)"
     Write-Host "AuthenticationType: $($domainObject.AuthenticationType)"
     Write-Host "IsVerified: $($domainObject.IsVerified)"
-    if ($domainObject.AuthenticationType -ne "Federated") { throw "Domain ist nicht Federated. Automatische Managed/Federated-Umschaltung ist ausdrücklich ausgeschlossen." }
-    if ($domainObject.IsVerified -ne $true) { throw "Domain ist nicht verifiziert." }
-    Status OK "Domain ist verifiziert und föderiert."
+    if ($domainObject.IsVerified -ne $true) { throw "Domain ist nicht verifiziert. Eine Föderation wird nur für verifizierte Domains unterstützt." }
+    if ($domainObject.AuthenticationType -notin @("Federated","Managed")) {
+        throw "Nicht unterstützter AuthenticationType '$($domainObject.AuthenticationType)'."
+    }
     $current = Get-Federation $Domain
-    $federationId = [string]$current.Id
-    Status OK "Genau eine Federation-Konfiguration gefunden: $federationId"
+    $isCreate = $false
+    if ($domainObject.AuthenticationType -eq "Federated") {
+        if ($null -eq $current) { throw "Domain ist als Federated markiert, aber es wurde keine Federation-Konfiguration gefunden. Inkonsistenter Zustand; manuelle Prüfung erforderlich." }
+        $federationId = [string]$current.Id
+        Status OK "Domain ist verifiziert und föderiert. Federation-ID: $federationId"
+        if ($CreateFederation) { throw "-CreateFederation wurde angegeben, die Domain besitzt aber bereits eine Federation. Verwende den Update-Modus." }
+    } else {
+        if ($null -ne $current) { throw "Domain ist Managed, aber es existiert bereits eine Federation-Konfiguration. Inkonsistenter Zustand; manuelle Prüfung erforderlich." }
+        if (-not $CreateFederation) {
+            $createAnswer = Read-Host "Die Domain ist Managed und hat keine Federation. Soll eine neue Keycloak-SAML-Federation erstellt werden? (JA/NEIN)"
+            if ($createAnswer -cne "JA") { Status WARN "Neuanlage abgebrochen; es wurden keine Änderungen vorgenommen."; return }
+        }
+        $isCreate = $true
+        $federationId = $null
+        Status WARN "Neue Federation wird vorbereitet. Die Domain wird bei Apply von Managed auf Federated umgestellt."
+    }
 
     Section "3. Keycloak-Metadaten prüfen"
     Write-Host "Metadata URL: $MetadataUrl"
@@ -190,16 +207,33 @@ try {
     foreach ($w in $script:Warnings) { Status WARN $w }
 
     Section "4. Soll-/Ist-Vergleich"
-    Compare-Setting "PassiveSignInUri" $current.PassiveSignInUri $passive "PassiveSignInUri" -Managed
-    Compare-Setting "SignOutUri" $current.SignOutUri $logout "SignOutUri" -Managed
-    Compare-Setting "IssuerUri" $current.IssuerUri $issuer "IssuerUri" -Managed
-    Compare-Setting "PreferredAuthenticationProtocol" $current.PreferredAuthenticationProtocol "saml" "PreferredAuthenticationProtocol" -Managed
-    Compare-Setting "SigningCertificate" $current.SigningCertificate $certBase64 "SigningCertificate" -Managed
-    Compare-Setting "IsSignedAuthenticationRequestRequired" $current.IsSignedAuthenticationRequestRequired $signedRequests "IsSignedAuthenticationRequestRequired" -Managed
+    if ($isCreate) {
+        $script:UpdateBody = @{
+            DisplayName = $Domain
+            PassiveSignInUri = $passive
+            SignOutUri = $logout
+            IssuerUri = $issuer
+            PreferredAuthenticationProtocol = "saml"
+            SigningCertificate = $certBase64
+            IsSignedAuthenticationRequestRequired = $signedRequests
+        }
+        foreach ($property in $script:UpdateBody.Keys) {
+            $script:Changes.Add([pscustomobject]@{Property=$property;Before=$null;After=$script:UpdateBody[$property]})
+            Status CHANGE "$property wird bei der Neuanlage gesetzt."
+        }
+        Status INFO "ActiveSignInUri und MetadataExchangeUri bleiben für Keycloak-SAML bewusst leer."
+    } else {
+        Compare-Setting "PassiveSignInUri" $current.PassiveSignInUri $passive "PassiveSignInUri" -Managed
+        Compare-Setting "SignOutUri" $current.SignOutUri $logout "SignOutUri" -Managed
+        Compare-Setting "IssuerUri" $current.IssuerUri $issuer "IssuerUri" -Managed
+        Compare-Setting "PreferredAuthenticationProtocol" $current.PreferredAuthenticationProtocol "saml" "PreferredAuthenticationProtocol" -Managed
+        Compare-Setting "SigningCertificate" $current.SigningCertificate $certBase64 "SigningCertificate" -Managed
+        Compare-Setting "IsSignedAuthenticationRequestRequired" $current.IsSignedAuthenticationRequestRequired $signedRequests "IsSignedAuthenticationRequestRequired" -Managed
+    }
 
     Section "5. Weitere Eigenschaften (nur Anzeige)"
     foreach ($name in @("ActiveSignInUri","MetadataExchangeUri","DisplayName","FederatedIdpMfaBehavior","PromptLoginBehavior","NextSigningCertificate","SigningCertificateUpdateStatus")) {
-        $v = Get-Property $current $name
+        $v = if ($null -ne $current) { Get-Property $current $name } else { $null }
         if ($name -match "Certificate" -and -not [string]::IsNullOrWhiteSpace([string]$v)) { $v = "vorhanden (Wert ausgelesen)" }
         if ($null -eq $v -or [string]::IsNullOrWhiteSpace([string]$v)) { $v = "<leer>" }
         Status INFO "$name = $v"
@@ -207,7 +241,8 @@ try {
 
     Section "6. Änderungsübersicht"
     Write-Host "Domain: $Domain"
-    Write-Host "Federation ID: $federationId"
+    Write-Host "Modus: $(if ($isCreate) {'Neuanlage'} else {'Update'})"
+    Write-Host "Federation ID: $(if ($federationId) {$federationId} else {'wird neu erzeugt'})"
     Write-Host "Änderungen: $($script:Changes.Count)"
     Write-Host "Warnungen: $($script:Warnings.Count)"
     if ($script:Changes.Count -eq 0) {
@@ -227,18 +262,24 @@ try {
 
     Section "8. Erneut prüfen und Backup erstellen"
     $domainAgain = Get-MgDomain -DomainId $Domain -ErrorAction Stop
-    if ($domainAgain.AuthenticationType -ne "Federated" -or $domainAgain.IsVerified -ne $true) { throw "Domainstatus hat sich geändert. Abbruch." }
+    if ($domainAgain.IsVerified -ne $true) { throw "Domain ist nicht mehr verifiziert. Abbruch." }
     $currentAgain = Get-Federation $Domain
-    if ([string]$currentAgain.Id -ne $federationId) { throw "Federation-ID hat sich geändert. Abbruch." }
-
-    foreach ($c in $script:Changes) {
-        $old = Norm (Get-Property $current $c.Property)
-        $new = Norm (Get-Property $currentAgain $c.Property)
-        if ($c.Property -eq "SigningCertificate") {
-            $old = NormCert ([string]$c.Before)
-            $new = NormCert ([string](Get-Property $currentAgain $c.Property))
+    if ($isCreate) {
+        if ($domainAgain.AuthenticationType -ne "Managed" -or $null -ne $currentAgain) {
+            throw "Domainstatus oder Federation-Konfiguration hat sich seit der Prüfung geändert. Neuanlage abgebrochen."
         }
-        if ($old -cne $new) { throw "Eigenschaft $($c.Property) wurde zwischenzeitlich geändert. Abbruch." }
+    } else {
+        if ($domainAgain.AuthenticationType -ne "Federated" -or $null -eq $currentAgain) { throw "Domainstatus hat sich geändert. Abbruch." }
+        if ([string]$currentAgain.Id -ne $federationId) { throw "Federation-ID hat sich geändert. Abbruch." }
+        foreach ($c in $script:Changes) {
+            $old = Norm (Get-Property $current $c.Property)
+            $new = Norm (Get-Property $currentAgain $c.Property)
+            if ($c.Property -eq "SigningCertificate") {
+                $old = NormCert ([string]$c.Before)
+                $new = NormCert ([string](Get-Property $currentAgain $c.Property))
+            }
+            if ($old -cne $new) { throw "Eigenschaft $($c.Property) wurde zwischenzeitlich geändert. Abbruch." }
+        }
     }
     Status OK "Keine zwischenzeitlichen Änderungen erkannt."
 
@@ -248,6 +289,7 @@ try {
         CreatedAt = (Get-Date).ToString("o")
         Domain = $Domain
         FederationId = $federationId
+        Operation = if ($isCreate) { "Create" } else { "Update" }
         MetadataUrl = $MetadataUrl
         DomainObject = $domainObject
         FederationConfiguration = $current
@@ -257,9 +299,18 @@ try {
     } | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $backupPath -Encoding UTF8
     Status OK "Backup erstellt: $backupPath"
 
-    Section "9. Update"
-    Update-MgDomainFederationConfiguration -DomainId $Domain -InternalDomainFederationId $federationId -BodyParameter $script:UpdateBody -ErrorAction Stop | Out-Null
-    Status OK "Update wurde von Microsoft Graph angenommen."
+    Section "9. $(if ($isCreate) {'Federation anlegen'} else {'Federation aktualisieren'})"
+    if ($isCreate) {
+        $created = New-MgDomainFederationConfiguration -DomainId $Domain -BodyParameter $script:UpdateBody -ErrorAction Stop
+        if ($null -eq $created -or [string]::IsNullOrWhiteSpace([string]$created.Id)) {
+            throw "Microsoft Graph hat keine verwendbare neue Federation-Konfiguration zurückgegeben. Domainstatus sofort prüfen."
+        }
+        $federationId = [string]$created.Id
+        Status OK "Neue Federation wurde von Microsoft Graph angelegt: $federationId"
+    } else {
+        Update-MgDomainFederationConfiguration -DomainId $Domain -InternalDomainFederationId $federationId -BodyParameter $script:UpdateBody -ErrorAction Stop | Out-Null
+        Status OK "Update wurde von Microsoft Graph angenommen."
+    }
 
     Section "10. Verifikation"
     $after = Get-Federation $Domain
