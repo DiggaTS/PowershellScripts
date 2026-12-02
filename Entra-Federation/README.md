@@ -9,7 +9,7 @@ PowerShell-Werkzeug zum Prüfen, kontrollierten Aktualisieren und optionalen Neu
 - Keycloak-Metadaten auf HTTP 200, XML-Struktur, SAML 2.0, HTTPS-Endpunkte und Signing-Zertifikat prüfen.
 - Sechs verwaltete Eigenschaften vergleichen und farbig anzeigen.
 - Weitere Federation-Eigenschaften nur anzeigen, nicht verändern.
-- Standardmäßig Dry-Run; Änderungen nur mit -Apply und manueller Eingabe von JA.
+- Vollständig interaktive Bedienung ohne Kommandozeilenparameter; Änderungen erst nach manueller Eingabe von JA.
 - Vor dem Update auf zwischenzeitliche Änderungen prüfen.
 - JSON-Backup vor dem Update erstellen.
 - Nach dem Update erneut auslesen und verifizieren.
